@@ -512,13 +512,45 @@ fn expand(st: &State, syms: Vec<SymRef>, follow_imports: bool, depth: u32) -> Ve
     out
 }
 
+/// The module that `m` refines, `B` in `module A refines B`. Dafny resolves
+/// the name in the module that declares `m`, so the lookup starts outside `m`.
+fn refined_module(st: &State, m: &SymRef, depth: u32) -> Option<SymRef> {
+    let target = m.sym().target.as_ref()?;
+    let segs: Vec<&str> = target.split('.').collect();
+    // The parent's name is inside the parent but outside all of its children.
+    // A top-level module has no parent, and `usize::MAX` is outside every symbol.
+    let offset = m.parent().map_or(usize::MAX, |p| p.sym().name_range.start);
+    resolve_module_path(st, &m.file, offset, &segs, false, depth + 1)
+}
+
+/// The modules that `m` refines, nearest first. For `module A refines B` and
+/// `module B refines C`, this is `B` and then `C`.
+fn refined_chain(st: &State, m: &SymRef, depth: u32) -> Vec<SymRef> {
+    let mut out: Vec<SymRef> = Vec::new();
+    let mut cur = m.clone();
+    while out.len() < MAX_DEPTH as usize {
+        let Some(next) = refined_module(st, &cur, depth) else { break };
+        // Stop on a cycle, which can occur in a file that is still being edited.
+        if next.same(m) || out.iter().any(|o| o.same(&next)) {
+            break;
+        }
+        out.push(next.clone());
+        cur = next;
+    }
+    out
+}
+
 /// Module-level scopes around `offset`, innermost first, ending with the
-/// default module (this file, its includes and its project).
+/// default module (this file, its includes and its project). A refining
+/// module also sees the declarations and imports of the modules it refines.
 fn module_levels(st: &State, file: &Arc<FileData>, offset: usize, follow_imports: bool, depth: u32) -> Vec<Vec<SymRef>> {
     let mut levels = Vec::new();
     for s in chain_at(file, offset).into_iter().rev() {
         if s.sym().kind == Kind::Module {
             levels.push(expand(st, s.children(), follow_imports, depth));
+            for r in refined_chain(st, &s, depth) {
+                levels.push(expand(st, r.children(), follow_imports, depth));
+            }
         }
     }
     let mut top = top_level(file);
@@ -1674,6 +1706,37 @@ module B {
             ("main.dfy", "include \"lib.dfy\"\nmethod M() { var y := Twice(2); }\n"),
         ]);
         assert_eq!(resolve(&st, "main.dfy", "Twice", 0), vec![("lib.dfy".into(), 0, "Twice".into())]);
+    }
+
+    #[test]
+    fn refining_module_sees_refined_module_scope() {
+        let src = r#"module X {
+  datatype Color = Red | Green
+  function F(): int { 1 }
+}
+module Y {
+  function F(): int { 2 }
+  function H(): int { 3 }
+}
+abstract module B {
+  import opened X
+  import Z = Y
+  function G(): int
+}
+module A refines B {
+  function G(): int { F() }
+  method M() { var c := Red; var h := Z.H(); }
+}
+"#;
+        let st = state_with(&[("r.dfy", src)]);
+        // `F` comes from `import opened X` in B, not from Y
+        assert_eq!(resolve(&st, "r.dfy", "F() }\n  method", 0), vec![("r.dfy".into(), 2, "F".into())]);
+        // constructor from the opened import
+        assert_eq!(resolve(&st, "r.dfy", "Red;", 0), vec![("r.dfy".into(), 1, "Red".into())]);
+        // alias declared in B
+        assert_eq!(resolve(&st, "r.dfy", "H();", 0), vec![("r.dfy".into(), 6, "H".into())]);
+        // `G` in A is its own declaration
+        assert_eq!(resolve(&st, "r.dfy", "G(): int {", 0), vec![("r.dfy".into(), 14, "G".into())]);
     }
 
     #[test]

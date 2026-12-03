@@ -1415,8 +1415,25 @@ pub fn resolve_at(st: &State, file: &Arc<FileData>, offset: usize) -> Vec<Target
 }
 
 pub fn resolve_ident(st: &State, file: &Arc<FileData>, ident: Node) -> Vec<Target> {
+    let name = text(ident, &file.text);
+    let hits = resolve_name(st, file, ident, name);
+    if !hits.is_empty() {
+        return hits;
+    }
+    // `reveal_F()` is the older form of `reveal F();` for an opaque function F.
+    // Dafny generates `reveal_F`, so it has no declaration and resolves to F.
+    match name.strip_prefix("reveal_") {
+        Some(f) if !f.is_empty() => resolve_name(st, file, ident, f)
+            .into_iter()
+            .filter(|t| matches!(t, Target::Sym(s) if matches!(s.sym().kind, Kind::Function | Kind::Predicate)))
+            .collect(),
+        _ => hits,
+    }
+}
+
+/// Resolves `ident` as if its text were `name`.
+fn resolve_name(st: &State, file: &Arc<FileData>, ident: Node, name: &str) -> Vec<Target> {
     let src = &file.text;
-    let name = text(ident, src);
     let parent = ident.parent();
     let parent_kind = parent.map(|p| p.kind()).unwrap_or("");
 
@@ -1737,6 +1754,34 @@ module A refines B {
         assert_eq!(resolve(&st, "r.dfy", "H();", 0), vec![("r.dfy".into(), 6, "H".into())]);
         // `G` in A is its own declaration
         assert_eq!(resolve(&st, "r.dfy", "G(): int {", 0), vec![("r.dfy".into(), 14, "G".into())]);
+    }
+
+    #[test]
+    fn reveal_lemma_resolves_to_the_function() {
+        let src = r#"module M {
+  function {:opaque} F(x: int): int { x + 1 }
+  opaque predicate P() { true }
+  class C {
+    function {:opaque} G(): int { 2 }
+    method Use() { reveal_G(); this.reveal_G(); }
+  }
+  lemma L() {
+    reveal_F();
+    reveal_P();
+    M.reveal_F();
+    C.reveal_G();
+  }
+}
+"#;
+        let st = state_with(&[("v.dfy", src)]);
+        let g = vec![("v.dfy".into(), 4, "G".into())];
+        let f = vec![("v.dfy".into(), 1, "F".into())];
+        assert_eq!(resolve(&st, "v.dfy", "reveal_G(); this", 0), g);
+        assert_eq!(resolve(&st, "v.dfy", "reveal_G(); }", 0), g);
+        assert_eq!(resolve(&st, "v.dfy", "reveal_F();\n    reveal_P", 0), f);
+        assert_eq!(resolve(&st, "v.dfy", "reveal_P", 0), vec![("v.dfy".into(), 2, "P".into())]);
+        assert_eq!(resolve(&st, "v.dfy", "reveal_F();\n    C.", 0), f);
+        assert_eq!(resolve(&st, "v.dfy", "reveal_G();\n  }", 0), g);
     }
 
     #[test]
